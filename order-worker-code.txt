@@ -1,0 +1,424 @@
+/**
+ * MIKHLAB SHAHEEN — order relay (Cloudflare Worker)
+ *
+ * The site POSTs an order here. The Worker delivers it on two independent
+ * channels so one outage cannot swallow a day of orders:
+ *
+ *   1. Telegram  — instant, to the owner's chat (bot token in a secret)
+ *   2. Email     — a second copy in the owner's inbox
+ *
+ * If both fail the Worker answers 502 and the site falls back to the existing
+ * wa.me link. An order is never silently dropped.
+ *
+ * Routes
+ *   GET  /   health check  -> {ok:true, channels:{...}}
+ *   POST /   an order      -> {ok:true, order:"#AB12CD", delivered:{telegram,email}}
+ *
+ * Secrets / vars (Worker > Settings > Variables and Secrets)
+ *   TELEGRAM_BOT_TOKEN  secret, required for Telegram delivery. From @BotFather.
+ *   TELEGRAM_CHAT_ID    secret, optional. Auto-detected from the bot's inbox
+ *                       if absent (owner must have sent /start to the bot).
+ *   RESEND_API_KEY      secret, required for email delivery (resend.com, free).
+ *   EMAIL_TO            var/secret, the owner's inbox. Required for email.
+ *   EMAIL_FROM          var, optional. Defaults to Resend's test sender.
+ *   ALLOWED_ORIGINS     var, optional. Comma separated site origins.
+ *   SHOP_NAME           var, optional. Shown in the message header.
+ *
+ * Optional email fallback without Resend: bind a Cloudflare Email Sending
+ * binding named SEND_EMAIL (needs a domain onboarded to Cloudflare).
+ */
+
+const MAX_BODY_BYTES = 8192;
+const MAX_TEXT = 3800; // Telegram allows 4096; keep headroom.
+const MAX_SUBJECT = 180;
+const DEFAULT_CURRENCY = "ج.م";
+const DEFAULT_SHOP = "MIKHLAB SHAHEEN";
+const RESEND_ENDPOINT = "https://api.resend.com/emails";
+const RESEND_TEST_SENDER = "MIKHLAB Orders <onboarding@resend.dev>";
+
+export default {
+  async fetch(request, env) {
+    const origin = request.headers.get("Origin") || "";
+    const cors = corsHeaders(origin, env);
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: cors });
+    }
+
+    if (request.method === "GET" || request.method === "HEAD") {
+      return json({ ok: true, service: "order-relay", channels: channels(env) }, 200, cors);
+    }
+
+    if (request.method !== "POST") {
+      return json({ ok: false, error: "method_not_allowed" }, 405, cors);
+    }
+
+    const allowed = parseOrigins(env);
+    if (allowed.length > 0 && origin && !allowed.includes(origin)) {
+      return json({ ok: false, error: "origin_not_allowed" }, 403, cors);
+    }
+
+    const raw = await request.text();
+    if (raw.length > MAX_BODY_BYTES) {
+      return json({ ok: false, error: "too_large" }, 413, cors);
+    }
+
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return json({ ok: false, error: "bad_json" }, 400, cors);
+    }
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return json({ ok: false, error: "bad_body" }, 400, cors);
+    }
+
+    // Honeypot: bots fill every field. Answer 200 so they do not retry.
+    if (clean(data._gotcha, 200)) {
+      return json({ ok: true, order: null }, 200, cors);
+    }
+
+    const order = normalize(data);
+    const problem = validate(order);
+    if (problem) {
+      return json({ ok: false, error: problem }, 422, cors);
+    }
+
+    const text = render(order, env).slice(0, MAX_TEXT);
+
+    // Both channels fire together; neither can block the other.
+    const [tg, mail] = await Promise.allSettled([
+      sendToTelegram(env, text),
+      sendToEmail(env, order, text),
+    ]);
+
+    const delivered = {
+      telegram: tg.status === "fulfilled" && tg.value === true,
+      email: mail.status === "fulfilled" && mail.value === true,
+    };
+
+    if (!delivered.telegram && !delivered.email) {
+      return json(
+        {
+          ok: false,
+          error: "delivery_failed",
+          detail: {
+            telegram: reason(tg, env),
+            email: reason(mail, env),
+          },
+        },
+        502,
+        cors
+      );
+    }
+
+    return json({ ok: true, order: order.id, delivered }, 200, cors);
+  },
+};
+
+/* ---------------------------------------------------------------- channels */
+
+function channels(env) {
+  return {
+    telegram: Boolean(env && env.TELEGRAM_BOT_TOKEN),
+    email: Boolean(env && env.EMAIL_TO && (env.RESEND_API_KEY || env.SEND_EMAIL)),
+  };
+}
+
+async function sendToTelegram(env, text) {
+  const chatId = await resolveChatId(env);
+  const sent = await telegram("sendMessage", env, {
+    chat_id: chatId,
+    text,
+    disable_web_page_preview: true,
+  });
+  if (!sent || sent.ok !== true) {
+    throw new Error(`telegram_rejected: ${safeDescription(sent) || "no response"}`);
+  }
+  return true;
+}
+
+async function sendToEmail(env, order, text) {
+  const to = clean(env && env.EMAIL_TO, 200);
+  if (!to) throw new Error("email_not_configured");
+
+  const subject = clean(
+    `طلب جديد #${order.id} — ${order.name || "بدون اسم"} — ${order.total !== null ? fmt(order.total) + " " + order.currency : ""}`,
+    MAX_SUBJECT
+  );
+
+  // Preferred: Resend HTTP API. No domain needed while the only recipient is
+  // the Resend account owner's own address.
+  if (env && env.RESEND_API_KEY) {
+    const res = await fetch(RESEND_ENDPOINT, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.RESEND_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: clean(env.EMAIL_FROM, 200) || RESEND_TEST_SENDER,
+        to: [to],
+        subject,
+        text,
+        html: `<div dir="rtl" style="font-family:system-ui,Segoe UI,Tahoma,sans-serif;font-size:15px;line-height:1.7"><pre style="white-space:pre-wrap;margin:0">${escapeHtml(text)}</pre></div>`,
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(`resend_${res.status}: ${body.slice(0, 160)}`);
+    }
+    return true;
+  }
+
+  // Alternative: Cloudflare Email Sending binding (needs an onboarded domain).
+  if (env && env.SEND_EMAIL) {
+    await env.SEND_EMAIL.send({
+      to,
+      from: clean(env.EMAIL_FROM, 200) || `orders@${shopDomain(env)}`,
+      subject,
+      text,
+    });
+    return true;
+  }
+
+  throw new Error("email_not_configured");
+}
+
+function shopDomain(env) {
+  const from = clean(env && env.EMAIL_FROM, 200);
+  const at = from.indexOf("@");
+  return at > -1 ? from.slice(at + 1) : "example.com";
+}
+
+function reason(settled, env) {
+  if (settled.status === "fulfilled") return "ok";
+  const msg = String((settled.reason && settled.reason.message) || settled.reason || "failed");
+  // Never echo anything that could carry a token.
+  return msg.replace(/bot\d+:[\w-]+/g, "bot<redacted>").slice(0, 200);
+}
+
+/* ------------------------------------------------------------------ input */
+
+function normalize(data) {
+  const items = Array.isArray(data.items)
+    ? data.items.slice(0, 12).map((it) => ({
+        title: clean(it && (it.title || it.name), 200),
+        color: clean(it && it.color, 60),
+        size: clean(it && it.size, 40),
+        qty: num(it && it.qty, 1),
+        price: num(it && it.price, 0),
+      }))
+    : [];
+
+  const order = {
+    id: clean(data.orderId, 24) || shortId(),
+    name: clean(data.name, 120),
+    phone: clean(data.phone, 40),
+    governorate: clean(data.governorate, 80),
+    city: clean(data.city, 80),
+    address: clean(data.address, 400),
+    notes: clean(data.notes, 500),
+    productUrl: clean(data.productUrl || data.url, 500),
+    page: clean(data.page, 200),
+    items,
+    currency: clean(data.currency, 12) || DEFAULT_CURRENCY,
+    subtotal: numOrNull(data.subtotal),
+    shipping: numOrNull(data.shipping),
+    total: numOrNull(data.total),
+    freeText: clean(data.text, 2500),
+    at: new Date(),
+  };
+
+  if (order.total === null && order.items.length > 0) {
+    const sub = order.subtotal ?? order.items.reduce((s, i) => s + i.price * i.qty, 0);
+    order.subtotal = sub;
+    order.total = sub + (order.shipping || 0);
+  }
+  return order;
+}
+
+function validate(o) {
+  // Plain relay: the site already built the whole message text.
+  if (o.freeText && !o.name && !o.phone && o.items.length === 0) return null;
+  if (!o.name) return "missing_name";
+  if (!o.phone) return "missing_phone";
+  if (!/^[0-9+\-\s()]{6,20}$/.test(o.phone)) return "bad_phone";
+  if (o.items.length === 0 && !o.address && !o.freeText) return "missing_address";
+  return null;
+}
+
+/* ------------------------------------------------------------------ output */
+
+function render(o, env) {
+  const shop = clean(env && env.SHOP_NAME, 60) || DEFAULT_SHOP;
+  const cur = o.currency;
+  const money = (n) => (n === null || n === undefined ? "—" : `${fmt(n)} ${cur}`);
+  const L = [];
+
+  L.push(`🛒 طلب جديد — ${shop}`);
+  L.push(`رقم الطلب: #${o.id}`);
+  L.push("━━━━━━━━━━━━━━━");
+
+  if (o.name) L.push(`👤 الاسم: ${o.name}`);
+  if (o.phone) L.push(`📞 الموبايل: ${o.phone}`);
+  if (o.governorate) L.push(`📍 المحافظة: ${o.governorate}`);
+  if (o.city) L.push(`🏙️ المدينة: ${o.city}`);
+  if (o.address) L.push(`🏠 العنوان: ${o.address}`);
+
+  if (o.items.length > 0) {
+    L.push("━━━━━━━━━━━━━━━");
+    o.items.forEach((it, i) => {
+      const bits = [it.title || "منتج"];
+      if (it.color) bits.push(`لون: ${it.color}`);
+      if (it.size) bits.push(`مقاس: ${it.size}`);
+      if (it.qty > 1) bits.push(`× ${it.qty}`);
+      const price = it.price ? ` — ${fmt(it.price * it.qty)} ${cur}` : "";
+      L.push(`${i + 1}) ${bits.join(" / ")}${price}`);
+    });
+  }
+
+  if (o.items.length > 0 || o.total !== null) {
+    L.push("━━━━━━━━━━━━━━━");
+    if (o.subtotal !== null) L.push(`السعر: ${money(o.subtotal)}`);
+    if (o.shipping !== null) L.push(`التوصيل: ${money(o.shipping)}`);
+    L.push(`الإجمالي: ${money(o.total)}`);
+    L.push("الدفع: عند الاستلام");
+  }
+
+  if (o.productUrl) {
+    L.push("━━━━━━━━━━━━━━━");
+    L.push(`🔗 لينك المنتج: ${o.productUrl}`);
+  }
+  if (o.notes) L.push(`📝 ملاحظات: ${o.notes}`);
+  if (o.freeText) {
+    L.push("━━━━━━━━━━━━━━━");
+    L.push(o.freeText);
+  }
+  if (o.page) L.push(`من صفحة: ${o.page}`);
+
+  L.push(`🕒 ${cairoTime(o.at)}`);
+  return L.join("\n");
+}
+
+function fmt(n) {
+  const rounded = Math.round(Number(n) * 100) / 100;
+  return String(rounded).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function cairoTime(d) {
+  try {
+    const s = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Africa/Cairo",
+      dateStyle: "short",
+      timeStyle: "short",
+    }).format(d);
+    return `${s} (القاهرة)`;
+  } catch {
+    return d.toISOString();
+  }
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/* ----------------------------------------------------------------- telegram */
+
+let cachedChatId = null;
+
+async function resolveChatId(env) {
+  if (env && env.TELEGRAM_CHAT_ID) return String(env.TELEGRAM_CHAT_ID).trim();
+  if (cachedChatId) return cachedChatId;
+
+  const updates = await telegram("getUpdates", env, { limit: 50, timeout: 0 });
+  if (!updates || updates.ok !== true || !Array.isArray(updates.result)) {
+    throw new Error("chat_id_unresolved");
+  }
+  // Most recent chat that wrote to the bot.
+  for (let i = updates.result.length - 1; i >= 0; i--) {
+    const msg = updates.result[i] && (updates.result[i].message || updates.result[i].channel_post);
+    const id = msg && msg.chat && msg.chat.id;
+    if (id) {
+      cachedChatId = id;
+      return id;
+    }
+  }
+  throw new Error("chat_id_unresolved");
+}
+
+async function telegram(method, env, payload) {
+  const token = env && env.TELEGRAM_BOT_TOKEN;
+  if (!token) throw new Error("bot_token_missing");
+  const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+function safeDescription(sent) {
+  if (!sent || typeof sent.description !== "string") return undefined;
+  return sent.description.slice(0, 200);
+}
+
+/* -------------------------------------------------------------------- utils */
+
+function corsHeaders(origin, env) {
+  const allowed = parseOrigins(env);
+  const allowOrigin = allowed.length === 0 ? "*" : allowed.includes(origin) ? origin : allowed[0];
+  return {
+    "Access-Control-Allow-Origin": allowOrigin,
+    "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Max-Age": "86400",
+    Vary: "Origin",
+  };
+}
+
+function parseOrigins(env) {
+  const raw = (env && env.ALLOWED_ORIGINS) || "";
+  return String(raw)
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function json(obj, status, headers) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", ...headers },
+  });
+}
+
+function clean(v, max) {
+  if (v === null || v === undefined) return "";
+  let s = String(v).replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+  if (s.length > max) s = s.slice(0, max);
+  return s;
+}
+
+function num(v, fallback) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function numOrNull(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function shortId() {
+  const bytes = new Uint8Array(4);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+}
